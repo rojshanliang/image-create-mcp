@@ -130,6 +130,12 @@ PROVIDER_BACKUP_MODEL=dall-e-3
 | `prompt` | string | 否* | 图片描述 |
 | `messages` | array | 否* | 对话消息 |
 | `images` | array | 否 | 上传图片路径列表（支持多图） |
+| `size` | string | 否 | 图片分辨率：`1024x1024` / `1024x1536` / `1536x1024` / `auto` |
+| `inpaint` | boolean | 否 | 是否启用局部重绘模式，适用于图像编辑 API |
+| `quality` | string | 否 | 图片质量：`low` / `medium` / `high` |
+| `background` | string | 否 | 背景类型：`transparent` / `opaque` / `auto` |
+| `timeoutMs` | number | 否 | API 请求超时时间，单位毫秒，默认 `120000` |
+| `downloadTimeoutMs` | number | 否 | 返回 URL 图片下载超时时间，单位毫秒，默认 `30000` |
 | `output.dir` | string | 否 | 输出目录 |
 | `output.filename` | string | 否 | 文件名（不含扩展名） |
 | `output.overwrite` | string | 否 | `error` / `overwrite` / `suffix` |

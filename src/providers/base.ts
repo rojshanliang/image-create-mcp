@@ -1,9 +1,19 @@
 import type { HttpRequest, HttpResponse } from '../types.js';
 
-// 发送 HTTP 请求
-export async function sendRequest(request: HttpRequest, timeoutMs = 60000): Promise<HttpResponse> {
+export const DEFAULT_REQUEST_TIMEOUT_MS = 120000;
+export const DEFAULT_DOWNLOAD_TIMEOUT_MS = 30000;
+
+// 发送 HTTP 请求，默认超时 120s，可由工具调用参数覆盖
+export async function sendRequest(
+  request: HttpRequest,
+  timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS
+): Promise<HttpResponse> {
   const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+  let didTimeout = false;
+  const timeoutId = setTimeout(() => {
+    didTimeout = true;
+    controller.abort();
+  }, timeoutMs);
 
   try {
     const response = await fetch(request.url, {
@@ -37,6 +47,9 @@ export async function sendRequest(request: HttpRequest, timeoutMs = 60000): Prom
     return { status: response.status, headers, body };
   } catch (error) {
     clearTimeout(timeoutId);
+    if (didTimeout) {
+      throw new Error(`API 请求超时: ${timeoutMs}ms`);
+    }
     throw error;
   }
 }
@@ -50,14 +63,21 @@ export function decodeBase64(base64: string): Uint8Array {
 const MAX_IMAGE_SIZE = 50 * 1024 * 1024;
 
 // 从 URL 下载图片
-export async function downloadImage(url: string): Promise<Uint8Array> {
+export async function downloadImage(
+  url: string,
+  timeoutMs = DEFAULT_DOWNLOAD_TIMEOUT_MS
+): Promise<Uint8Array> {
   const parsedUrl = new URL(url);
   if (parsedUrl.protocol !== 'https:') {
     throw new Error('仅支持 HTTPS 协议的图片 URL');
   }
 
   const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 30000);
+  let didTimeout = false;
+  const timeoutId = setTimeout(() => {
+    didTimeout = true;
+    controller.abort();
+  }, timeoutMs);
 
   try {
     const response = await fetch(url, { signal: controller.signal });
@@ -85,6 +105,9 @@ export async function downloadImage(url: string): Promise<Uint8Array> {
     return new Uint8Array(buffer);
   } catch (error) {
     clearTimeout(timeoutId);
+    if (didTimeout) {
+      throw new Error(`下载图片超时: ${timeoutMs}ms`);
+    }
     throw error;
   }
 }

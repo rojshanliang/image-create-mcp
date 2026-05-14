@@ -7,7 +7,14 @@ import { existsSync } from 'fs';
 
 import { loadConfigFromEnv, getProviderConfig, getAvailableProviders } from './config.js';
 import { saveImages, resolveOutputDir } from './image-save.js';
-import { sendRequest, decodeBase64, downloadImage, inferMimeType } from './providers/base.js';
+import {
+  DEFAULT_DOWNLOAD_TIMEOUT_MS,
+  DEFAULT_REQUEST_TIMEOUT_MS,
+  sendRequest,
+  decodeBase64,
+  downloadImage,
+  inferMimeType,
+} from './providers/base.js';
 import type {
   ChatMessage,
   HttpRequest,
@@ -99,6 +106,35 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                 description: '本地图片路径或 data URL',
               },
             },
+            size: {
+              type: 'string',
+              description: '图片分辨率（适用于图像生成API）：1024x1024（方图）/ 1024x1536（竖图）/ 1536x1024（横图）/ auto',
+              enum: ['1024x1024', '1024x1536', '1536x1024', 'auto'],
+            },
+            inpaint: {
+              type: 'boolean',
+              description: '是否启用局部重绘（图片编辑）模式。为 true 时需同时提供 images（源图）和 prompt（编辑描述），图像API端点将自动切换至 /images/edits',
+            },
+            quality: {
+              type: 'string',
+              description: '图片质量（适用于图像生成API）：low（快速/低价）/ medium / high（高质量/较贵）',
+              enum: ['low', 'medium', 'high'],
+            },
+            background: {
+              type: 'string',
+              description: '背景类型（适用于图像生成API）：transparent（透明背景，需 output_format=png）/ opaque（不透明）/ auto',
+              enum: ['transparent', 'opaque', 'auto'],
+            },
+            timeoutMs: {
+              type: 'number',
+              description: `API 请求超时时间（毫秒），默认 ${DEFAULT_REQUEST_TIMEOUT_MS}`,
+              minimum: 1,
+            },
+            downloadTimeoutMs: {
+              type: 'number',
+              description: `返回 URL 图片下载超时时间（毫秒），默认 ${DEFAULT_DOWNLOAD_TIMEOUT_MS}`,
+              minimum: 1,
+            },
             output: {
               type: 'object',
               description: '输出选项',
@@ -163,23 +199,27 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         filename: input.output?.filename || generateFilename(config.defaults.filenamePrefix),
         overwrite: input.output?.overwrite || config.defaults.overwrite,
       },
+      size: input.size,
+      inpaint: input.inpaint,
+      quality: input.quality,
+      background: input.background,
+      timeoutMs: normalizeTimeoutMs(input.timeoutMs, 'timeoutMs', DEFAULT_REQUEST_TIMEOUT_MS),
+      downloadTimeoutMs: normalizeTimeoutMs(
+        input.downloadTimeoutMs,
+        'downloadTimeoutMs',
+        DEFAULT_DOWNLOAD_TIMEOUT_MS
+      ),
     };
 
-    const httpRequest: HttpRequest = {
-      method: 'POST',
-      url: providerConfig.apiUrl,
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${providerConfig.apiKey}`,
-      },
-      body: {
-        model: normalized.model,
-        messages: normalized.messages,
-      },
-    };
+    // 根据 API URL 判断调用模式：图像生成API 或 聊天补全API
+    const httpRequest: HttpRequest = buildHttpRequest(
+      normalized,
+      providerConfig,
+      imageParts,
+    );
 
     // 发送请求
-    const httpResponse = await sendRequest(httpRequest);
+    const httpResponse = await sendRequest(httpRequest, normalized.timeoutMs);
 
     if (httpResponse.status !== 200) {
       const error = httpResponse.body as { error?: { message?: string } };
@@ -194,7 +234,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     }
 
     // 下载 URL 类型的图片
-    const resolvedImages = await resolveImages(images);
+    const resolvedImages = await resolveImages(images, normalized.downloadTimeoutMs);
 
     // 保存图片
     const savedImages = await saveImages(resolvedImages, normalized.output);
@@ -269,7 +309,29 @@ function buildUserMessageContent(
 
 // 解析响应中的图片
 function parseResponse(body: unknown): ImagePayload[] {
-  const response = body as {
+  const images: ImagePayload[] = [];
+
+  // 优先处理 OpenAI images API 格式：{data: [{b64_json?, url?}]}
+  const imagesApiResp = body as { data?: Array<{ b64_json?: string; url?: string }> };
+  if (Array.isArray(imagesApiResp.data) && imagesApiResp.data.length > 0) {
+    for (const item of imagesApiResp.data) {
+      if (item.b64_json) {
+        const bytes = decodeBase64(item.b64_json);
+        images.push({ bytes, mimeType: inferMimeType(bytes), source: 'b64' });
+      } else if (item.url) {
+        images.push({
+          bytes: new Uint8Array(),
+          mimeType: 'image/png',
+          source: 'url',
+          _url: item.url,
+        } as ImagePayload & { _url: string });
+      }
+    }
+    if (images.length > 0) return images;
+  }
+
+  // 回退到聊天补全格式：{choices: [{message: {content}}]}
+  const chatResp = body as {
     choices?: Array<{
       message?: {
         content?: string | Array<{
@@ -286,100 +348,75 @@ function parseResponse(body: unknown): ImagePayload[] {
     }>;
   };
 
-  const images: ImagePayload[] = [];
-
-  for (const choice of response.choices || []) {
+  for (const choice of chatResp.choices || []) {
     const message = choice.message;
     const content = message?.content;
 
-    // 处理 message.images 字段（gcli 格式）
+    // message.images 字段（gcli 格式）
     if (message?.images && Array.isArray(message.images)) {
       for (const img of message.images) {
         if (img.image_url?.url) {
           const url = img.image_url.url;
           if (url.startsWith('data:')) {
-            const base64Match = url.match(/base64,(.+)/);
-            if (base64Match) {
-              const bytes = decodeBase64(base64Match[1]);
+            const m = url.match(/base64,(.+)/);
+            if (m) {
+              const bytes = decodeBase64(m[1]);
               images.push({ bytes, mimeType: inferMimeType(bytes), source: 'b64' });
             }
           } else {
-            images.push({
-              bytes: new Uint8Array(),
-              mimeType: 'image/png',
-              source: 'url',
-              _url: url,
-            } as ImagePayload & { _url: string });
+            images.push({ bytes: new Uint8Array(), mimeType: 'image/png', source: 'url', _url: url } as ImagePayload & { _url: string });
           }
         }
       }
     }
 
     if (typeof content === 'string') {
-      // Markdown base64 格式: ![...](data:image/...;base64,...)
       for (const match of content.matchAll(/!\[.*?\]\((data:image\/[^;]+;base64,([^)]+))\)/g)) {
         const bytes = decodeBase64(match[2]);
         images.push({ bytes, mimeType: inferMimeType(bytes), source: 'b64' });
       }
-
-      // Markdown URL 格式: ![...](https://...)
       for (const match of content.matchAll(/!\[.*?\]\((https?:\/\/[^)]+)\)/g)) {
-        images.push({
-          bytes: new Uint8Array(),
-          mimeType: 'image/png',
-          source: 'url',
-          _url: match[1],
-        } as ImagePayload & { _url: string });
+        images.push({ bytes: new Uint8Array(), mimeType: 'image/png', source: 'url', _url: match[1] } as ImagePayload & { _url: string });
       }
     } else if (Array.isArray(content)) {
-      // 数组格式
       for (const part of content) {
-        // image_url 格式
         if (part.type === 'image_url' && part.image_url?.url) {
           const url = part.image_url.url;
           if (url.startsWith('data:')) {
-            const base64Match = url.match(/base64,(.+)/);
-            if (base64Match) {
-              const bytes = decodeBase64(base64Match[1]);
+            const m = url.match(/base64,(.+)/);
+            if (m) {
+              const bytes = decodeBase64(m[1]);
               images.push({ bytes, mimeType: inferMimeType(bytes), source: 'b64' });
             }
           } else {
-            images.push({
-              bytes: new Uint8Array(),
-              mimeType: 'image/png',
-              source: 'url',
-              _url: url,
-            } as ImagePayload & { _url: string });
+            images.push({ bytes: new Uint8Array(), mimeType: 'image/png', source: 'url', _url: url } as ImagePayload & { _url: string });
           }
         }
-        // inline_data 格式 (Gemini/OpenRouter 风格)
         if (part.type === 'image' && part.inline_data?.data) {
           const bytes = decodeBase64(part.inline_data.data);
-          images.push({
-            bytes,
-            mimeType: part.inline_data.mime_type || inferMimeType(bytes),
-            source: 'b64',
-          });
+          images.push({ bytes, mimeType: part.inline_data.mime_type || inferMimeType(bytes), source: 'b64' });
         }
       }
     }
   }
 
   if (images.length === 0) {
-    const rawResponse = JSON.stringify(body, null, 2);
-    throw new Error(`响应中没有图片数据。原始响应: ${rawResponse}`);
+    throw new Error(`响应中没有图片数据。原始响应: ${JSON.stringify(body, null, 2).slice(0, 500)}`);
   }
 
   return images;
 }
 
 // 下载 URL 类型的图片
-async function resolveImages(payloads: ImagePayload[]): Promise<ImagePayload[]> {
+async function resolveImages(
+  payloads: ImagePayload[],
+  downloadTimeoutMs: number
+): Promise<ImagePayload[]> {
   return Promise.all(
     payloads.map(async (payload) => {
       const urlPayload = payload as ImagePayload & { _url?: string };
       if (payload.source === 'url' && urlPayload._url) {
-        const bytes = await downloadImage(urlPayload._url);
+        const bytes = await downloadImage(urlPayload._url, downloadTimeoutMs);
         return { bytes, mimeType: inferMimeType(bytes), source: 'url' as const };
       }
       return payload;
@@ -417,6 +454,105 @@ function extractPromptFromMessages(messages: ChatMessage[]): string {
 function generateFilename(prefix: string): string {
   const timestamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
   return `${prefix}-${timestamp}`;
+}
+
+function normalizeTimeoutMs(
+  value: number | undefined,
+  fieldName: string,
+  defaultValue: number
+): number {
+  if (value === undefined) {
+    return defaultValue;
+  }
+  if (!Number.isFinite(value) || value < 1) {
+    throw new Error(`${fieldName} 必须是不小于 1 的毫秒数`);
+  }
+  return Math.floor(value);
+}
+
+// 判断是否为图像生成API端点（非聊天补全）
+function isImagesApiUrl(url: string): boolean {
+  return /\/images\/(generations|edits)/.test(url);
+}
+
+// 构造 HTTP 请求（根据API类型自动选择格式）
+function buildHttpRequest(
+  normalized: NormalizedInput,
+  providerConfig: { apiKey: string; apiUrl: string; model: string },
+  imageParts: MessagePart[],
+): HttpRequest {
+  const useImagesApi = isImagesApiUrl(providerConfig.apiUrl);
+
+  if (useImagesApi) {
+    if (normalized.inpaint && imageParts.length > 0) {
+      // 局部重绘：切换到 /images/edits 端点，JSON body
+      // image 字段为结构化数组：[{type:"input_image", image_url:"data:..."}]
+      const editUrl = providerConfig.apiUrl.replace(
+        /\/images\/generations(\/.*)?$/,
+        '/images/edits'
+      );
+
+      const imageArray = imageParts
+        .filter((p): p is { type: 'image_url'; image_url: { url: string } } => p.type === 'image_url')
+        .map((p) => ({ type: 'input_image', image_url: p.image_url.url }));
+
+      const body: Record<string, unknown> = {
+        model: normalized.model,
+        prompt: normalized.prompt || '',
+        image: imageArray,
+        n: 1,
+      };
+      if (normalized.size) body.size = normalized.size;
+      if (normalized.quality) body.quality = normalized.quality;
+
+      return {
+        method: 'POST',
+        url: editUrl,
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${providerConfig.apiKey}`,
+        },
+        body,
+      };
+    }
+
+    // 文生图：标准图像生成API JSON格式
+    const body: Record<string, unknown> = {
+      model: normalized.model,
+      prompt: normalized.prompt,
+      n: 1,
+    };
+    if (normalized.size) body.size = normalized.size;
+    if (normalized.quality) body.quality = normalized.quality;
+    if (normalized.background) body.background = normalized.background;
+
+    return {
+      method: 'POST',
+      url: providerConfig.apiUrl,
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${providerConfig.apiKey}`,
+      },
+      body,
+    };
+  }
+
+  // 聊天补全模式：沿用原有格式，size 作为附加参数透传
+  const body: Record<string, unknown> = {
+    model: normalized.model,
+    messages: normalized.messages,
+  };
+  if (normalized.size) body.size = normalized.size;
+
+  return {
+    method: 'POST',
+    url: providerConfig.apiUrl,
+    headers: {
+      'Content-Type': 'application/json',
+      'Authorization': `Bearer ${providerConfig.apiKey}`,
+    },
+    body,
+  };
 }
 
 // 启动服务器

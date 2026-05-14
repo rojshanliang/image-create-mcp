@@ -36,6 +36,12 @@ export interface ImageGenerateInput {
   messages?: ChatMessage[];
   images?: string[];
   output?: OutputOptions;
+  size?: string;
+  inpaint?: boolean;
+  quality?: 'low' | 'medium' | 'high';
+  background?: 'transparent' | 'opaque' | 'auto';
+  timeoutMs?: number;
+  downloadTimeoutMs?: number;
 }
 
 // 标准化输入
@@ -45,6 +51,12 @@ export interface NormalizedInput {
   prompt: string;
   messages: ChatMessage[];
   output: Required<OutputOptions>;
+  size?: string;
+  inpaint?: boolean;
+  quality?: 'low' | 'medium' | 'high';
+  background?: 'transparent' | 'opaque' | 'auto';
+  timeoutMs: number;
+  downloadTimeoutMs: number;
 }
 
 // HTTP 请求
